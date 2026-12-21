@@ -58,6 +58,7 @@ final class PlayerDocument: ObservableObject {
     var selection: ClosedRange<Double> {
         let lo = max(window.lowerBound, inPoint ?? window.lowerBound)
         let hi = min(window.upperBound, outPoint ?? window.upperBound)
+        if lo > window.upperBound || hi < window.lowerBound { return window }   // left over from before an edit
         return lo <= hi ? lo...hi : hi...lo
     }
     var hasSelection: Bool { inPoint != nil || outPoint != nil }
@@ -95,6 +96,7 @@ final class PlayerDocument: ObservableObject {
         perform("Paste") { $0.paste(EditClipboard.segments, at: at) }
         inPoint = at
         outPoint = at + length
+        buildIndex()   // pasted clips need keyframes for lossless commands
     }
 
     func trim() {
@@ -111,9 +113,27 @@ final class PlayerDocument: ObservableObject {
         audioStream = availableAudio.first?.index
     }
 
-    func undo() { history.undo(); position = clampToWindow(position) }
-    func redo() { history.redo(); position = clampToWindow(position) }
-    func revertAll() { history.revertAll(); position = clampToWindow(position); cancelSelection() }
+    func undo() { history.undo(); afterHistoryChange() }
+    func redo() { history.redo(); afterHistoryChange() }
+    func revertAll() { history.revertAll(); afterHistoryChange() }
+
+    private func afterHistoryChange() {
+        position = clampToWindow(position)
+        cancelSelection()
+        // Deleting an audio track can be undone or redone: keep the chosen track one that exists.
+        if primary.companionAudio == nil, !availableAudio.contains(where: { $0.index == audioStream }) {
+            audioStream = availableAudio.first?.index
+        }
+    }
+
+    /// Sound an export would have: the first clip in the edit with an audio track.
+    var exportAudioInfo: StreamInfo? {
+        edit.segments.lazy.compactMap { seg -> StreamInfo? in
+            guard let src = self.sources[seg.sourceID] else { return nil }
+            if src.companionAudio != nil { return src.companionInfo?.audioStreams.first }
+            return self.streams(for: src.id).audio.flatMap { a in src.info.streams.first { $0.index == a } }
+        }.first
+    }
 
     // MARK: Keyframes
 
@@ -131,7 +151,9 @@ final class PlayerDocument: ObservableObject {
         let aPos = primary.info.audioStreams.firstIndex { $0.index == audioStream } ?? 0
         let vs = src.info.videoStreams, auds = src.info.audioStreams
         let v = vs.indices.contains(vPos) ? vs[vPos].index : vs.first?.index
-        let a = src.companionAudio != nil ? nil : (auds.indices.contains(aPos) ? auds[aPos].index : auds.first?.index)
+        // With the first clip's sound deleted, the others stay silent too.
+        let deleted = audioStream == nil && !primary.info.audioStreams.isEmpty && primary.companionAudio == nil
+        let a = src.companionAudio != nil || deleted ? nil : (auds.indices.contains(aPos) ? auds[aPos].index : auds.first?.index)
         return (v, a)
     }
 
@@ -156,7 +178,8 @@ final class PlayerDocument: ObservableObject {
             let st = streams(for: s.id)
             let v = s.info.streams.first { $0.index == st.video }
             let a = s.companionInfo?.audioStreams.first ?? s.info.streams.first { $0.index == st.audio }
-            return [v?.codec ?? "-", "\(v?.width ?? 0)x\(v?.height ?? 0)", String(format: "%.3f", v?.frameRate ?? 0),
+            // Joining copies streams by position, so their order must match as well.
+            return ["\(st.video ?? -1):\(st.audio ?? -1)", v?.codec ?? "-", "\(v?.width ?? 0)x\(v?.height ?? 0)", String(format: "%.3f", v?.frameRate ?? 0),
                     a?.codec ?? "-", "\(a?.sampleRate ?? 0)", "\(a?.channels ?? 0)"].joined(separator: "/")
         }
         return Set(used.map(signature)).count > 1
@@ -186,11 +209,11 @@ final class PlayerDocument: ObservableObject {
 
     /// Keyframe position (in timeline time) next to `t` in `direction` (+1 / -1).
     func keyframe(from t: Double, direction: Int) -> Double? {
-        guard let loc = edit.locate(t), let idx = indexes[loc.sourceID] else { return nil }
+        // Going back, look from just before `t`: at a cut that is the piece before it.
+        guard let loc = edit.locate(direction > 0 ? t : max(0, t - 0.001)), let idx = indexes[loc.sourceID] else { return nil }
         let seg = edit.segments[loc.segmentIndex]
-        let k = direction > 0 ? idx.keyframe(after: loc.sourceTime) : idx.keyframe(before: loc.sourceTime)
-        guard let k else { return direction > 0 ? window.upperBound : window.lowerBound }
-        if k < seg.start || k >= seg.end {
+        let found = direction > 0 ? idx.keyframe(after: loc.sourceTime) : idx.keyframe(atOrBefore: loc.sourceTime)
+        guard let k = found, k >= seg.start, k < seg.end else {
             // Outside the segment: jump to the segment boundary.
             let start = loc.segmentTimelineStart
             return direction > 0 ? min(start + seg.duration, window.upperBound) : max(start, window.lowerBound)
@@ -216,7 +239,10 @@ final class PlayerDocument: ObservableObject {
         // Appended clips: their own stream numbers for the chosen tracks.
         for id in Set(segs.map(\.sourceID)) where id != primary.id {
             let st = streams(for: id)
-            req.selections[id] = StreamSelection(video: st.video, audio: st.audio.map { [$0] } ?? [])
+            req.selections[id] = StreamSelection(video: st.video, audio: st.audio.map { chosen in
+                // All tracks: as many as the first clip contributes, in order.
+                allAudio && audio.count > 1 ? Array((sources[id]?.info.audioStreams ?? []).prefix(audio.count).map(\.index)) : [chosen]
+            } ?? [])
         }
         req.audioMix = audioMode
         req.fixDataBreaks = fixTimecodeBreaks

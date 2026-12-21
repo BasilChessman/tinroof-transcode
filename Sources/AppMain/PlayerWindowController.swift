@@ -114,12 +114,11 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, NSMenu
         videoView.onFileDrop = { [weak self] urls, _ in self?.handleDrop(urls) }
         timeline.onSeek = { [weak self] t, extend in self?.move(to: t, extend: extend) }
 
-        engine.onFrame = { [weak self] image, time in
+        engine.onFrame = { [weak self] image, _ in
             guard let self else { return }
             self.videoView.show(image)
             self.currentFrameImage = image
             self.lastImageSize = CGSize(width: image.width, height: image.height)
-            if !self.engine.isPlaying { self.doc.position = time }
         }
         engine.onStop = { [weak self] in
             guard let self else { return }
@@ -157,7 +156,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, NSMenu
         timeline.cutPoints = d.edit.cutPoints
         timeline.progress = d.indexingProgress
         timeline.markers = d.fixTimecodeBreaks ? (d.primaryIndex?.breaks ?? []) : []
-        timeLabel.stringValue = Timecode.format(d.position)
+        timeLabel.stringValue = Timecode.format(currentTime)
         chrome.inLabel.stringValue = Timecode.format(d.selection.lowerBound)
         chrome.outLabel.stringValue = Timecode.format(d.selection.upperBound)
         chrome.trimStartLabel.stringValue = Timecode.format(d.window.lowerBound)
@@ -224,8 +223,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, NSMenu
     func appendClips(_ urls: [URL]) {
         let files = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         guard !files.isEmpty else { return }
-        engine.stop(notify: false)
-        updatePlayButton()
+        haltPlayback()
         AppDelegate.shared.log("Appending \(files.count) clip(s) to \(doc.title)…")
         Task.detached(priority: .userInitiated) {
             var loaded: [SourceMedia] = []
@@ -299,9 +297,19 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     // MARK: Navigation
 
+    /// Stops playback and leaves the playhead where it had got to.
+    private func haltPlayback() {
+        guard engine.isPlaying else { return }
+        let t = engine.clock.now()
+        engine.stop(notify: false)
+        shuttleRate = 0
+        restoreStopHandler()
+        doc.position = doc.clampToWindow(t)
+        updatePlayButton()
+    }
+
     func move(to t: Double, extend: Bool) {
-        let wasPlaying = engine.isPlaying
-        if wasPlaying { engine.stop(notify: false); updatePlayButton() }
+        haltPlayback()
         let d = doc
         let target = d.clampToWindow(t)
         if extend {
@@ -331,6 +339,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, NSMenu
         var start = doc.position
         if start >= doc.window.upperBound - 0.05 { start = doc.window.lowerBound }
         shuttleRate = 1
+        restoreStopHandler()   // drop the handler of an earlier selection loop
         engine.play(from: start, rate: 1, snapshot)
         updatePlayButton()
     }
@@ -505,15 +514,15 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, NSMenu
     @objc func cancelSelection(_ sender: Any?) { doc.cancelSelection(); selectionAnchor = nil }
     @objc override func selectAll(_ sender: Any?) { doc.cancelSelection() }
 
-    @objc func cut(_ sender: Any?) { engine.stop(notify: false); doc.cut(); afterEdit() }
+    @objc func cut(_ sender: Any?) { haltPlayback(); doc.cut(); afterEdit() }
     @objc func copy(_ sender: Any?) { doc.copy() }
-    @objc func paste(_ sender: Any?) { engine.stop(notify: false); doc.paste(); afterEdit() }
-    @objc func trimSelection(_ sender: Any?) { engine.stop(notify: false); doc.trim(); afterEdit() }
-    @objc func revertTrimming(_ sender: Any?) { doc.revertTrimming(); afterEdit() }
-    @objc func revertAllChanges(_ sender: Any?) { doc.revertAll(); afterEdit() }
-    @objc func undo(_ sender: Any?) { engine.stop(notify: false); doc.undo(); afterEdit() }
-    @objc func redo(_ sender: Any?) { engine.stop(notify: false); doc.redo(); afterEdit() }
-    @objc func deleteAudioTrack(_ sender: Any?) { doc.deleteAudioTrack(); engine.invalidateDecoders(); afterEdit() }
+    @objc func paste(_ sender: Any?) { haltPlayback(); doc.paste(); afterEdit() }
+    @objc func trimSelection(_ sender: Any?) { haltPlayback(); doc.trim(); afterEdit() }
+    @objc func revertTrimming(_ sender: Any?) { haltPlayback(); doc.revertTrimming(); afterEdit() }
+    @objc func revertAllChanges(_ sender: Any?) { haltPlayback(); doc.revertAll(); afterEdit() }
+    @objc func undo(_ sender: Any?) { haltPlayback(); doc.undo(); afterEdit() }
+    @objc func redo(_ sender: Any?) { haltPlayback(); doc.redo(); afterEdit() }
+    @objc func deleteAudioTrack(_ sender: Any?) { haltPlayback(); doc.deleteAudioTrack(); engine.invalidateDecoders(); afterEdit() }
 
     private func afterEdit() {
         updatePlayButton()
@@ -525,7 +534,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, NSMenu
     @objc func goToOut(_ sender: Any?) { move(to: doc.selection.upperBound, extend: false) }
     @objc func goToKeyframe(_ sender: Any?) {
         let t = currentTime
-        let before = doc.keyframe(from: t + 0.0005, direction: -1) ?? t
+        let before = doc.keyframe(from: t + 0.0015, direction: -1) ?? t
         let after = doc.keyframe(from: t, direction: 1) ?? t
         move(to: abs(after - t) < abs(t - before) ? after : before, extend: false)
     }

@@ -110,9 +110,9 @@ struct ProgressListView: View {
             .overlay { if queue.tasks.isEmpty { Text("No conversions yet").foregroundStyle(.secondary) } }
             Divider()
             HStack {
-                Button("Stop") { queue.cancelAll(); queue.autoStart = true }.disabled(queue.runningCount == 0)
+                Button("Stop") { queue.stopEverything() }.disabled(queue.runningCount == 0)
                 Spacer()
-                Button("Clear Finished") { queue.remove(Set(queue.tasks.filter { !$0.status.isRunning }.map(\.id))) }
+                Button("Clear Finished") { queue.clearFinished() }
             }
             .padding(10)
         }
@@ -367,7 +367,7 @@ struct OpenURLView: View {
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
-                Button(action == .open ? "Open" : "Download…") { go() }.keyboardShortcut(.defaultAction).disabled(busy || URL(string: text)?.scheme == nil)
+                Button(action == .open ? "Open" : "Download…") { go() }.keyboardShortcut(.defaultAction).disabled(busy || URL(string: text.trimmingCharacters(in: .whitespaces))?.scheme == nil)
             }
         }
         .formStyle(.grouped)
@@ -390,6 +390,7 @@ struct OpenURLView: View {
                     let panel = NSSavePanel()
                     var name = media.lastPathComponent
                     if name.isEmpty || !name.contains(".") { name = (url.lastPathComponent.isEmpty ? "download" : url.lastPathComponent) + ".mp4" }
+                    if PageResolver.isPlaylist(media) { name = (name as NSString).deletingPathExtension + ".mp4" }   // the stream, not its playlist
                     panel.nameFieldStringValue = name
                     guard panel.runModal() == .OK, let out = panel.url else { return }
                     let req = RenderRequest(sources: [], segments: [Segment(sourceID: UUID(), start: 0, end: 1)], videoStream: nil, audioStreams: [])
@@ -483,11 +484,19 @@ enum BatchAddFlow {
 
     private static func finish(task: Task_, sources: [SourceMedia], folder: URL, fix: Bool, reuseSettings: Bool) {
         let batch = AppDelegate.shared.batch
+        guard !sources.isEmpty else {
+            let a = NSAlert()
+            a.messageText = "None of the files could be read."
+            a.informativeText = "The Log window shows why."
+            a.runModal()
+            return
+        }
         switch task {
         case .export(let kind):
             if reuseSettings, let s = lastExportSettings[kind] {
                 let model = ExporterModel(kind: kind, player: nil, presets: AppDelegate.shared.presets)
                 model.settings = s
+                model.batchFixBreaks = fix
                 model.batchSources = sources
                 model.batchFolder = folder
                 model.make()
@@ -495,9 +504,8 @@ enum BatchAddFlow {
                 let model = ExporterModel(kind: kind, player: nil, presets: AppDelegate.shared.presets)
                 model.batchSources = sources
                 model.batchFolder = folder
-                if let v = sources.first?.info.videoStreams.first, kind != .audio {
-                    model.settings.frameSize = CommandBuilder.defaultFrameSize(for: model.settings, source: v)
-                }
+                model.batchFixBreaks = fix
+                if kind != .audio { model.fitToSource() }
                 let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 700), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
                 w.title = "\(kind.rawValue) Exporter — \(sources.count) file(s)"
                 w.contentView = NSHostingView(rootView: ExporterView(model: model))
@@ -518,7 +526,7 @@ enum BatchAddFlow {
                 req.fixDataBreaks = fix
                 req.applyPreferences()
                 let out = folder.appendingPathComponent(src.baseName).appendingPathExtension(target.primaryExtension)
-                batch.add(JobSpec(kind: .convert(target), request: req, output: out))
+                batch.add(JobSpec(kind: .convert(target), request: req, output: out), keepExisting: true)
             }
         case .saveAs:
             for src in sources {
@@ -527,7 +535,7 @@ enum BatchAddFlow {
                 req.fixDataBreaks = fix
                 req.applyPreferences()
                 let out = folder.appendingPathComponent(src.baseName + " copy").appendingPathExtension(SaveAsFormat.original.fileExtension(source: src))
-                batch.add(JobSpec(kind: .saveAs(.original), request: req, output: out))
+                batch.add(JobSpec(kind: .saveAs(.original), request: req, output: out), keepExisting: true)
             }
         }
     }

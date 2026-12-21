@@ -42,5 +42,11 @@ let package = Package(
             dependencies: ["MediaCore", "CMedia"],
             path: "Tests/MediaCoreTests"
         ),
+        // Player, edit document and playback engine, driven without showing windows.
+        .testTarget(
+            name: "AppMainTests",
+            dependencies: ["AppMain", "MediaCore"],
+            path: "Tests/AppMainTests"
+        ),
     ]
 )

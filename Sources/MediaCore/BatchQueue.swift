@@ -43,23 +43,42 @@ public final class BatchQueue: ObservableObject {
     @Published public var isProcessing = false
     @Published public var autoStart = false
     /// 0 = automatic.
-    @Published public var simultaneousTasks = 0
+    @Published public var simultaneousTasks = 0 { didSet { if simultaneousTasks != oldValue { pump() } } }
     /// Script or app run when every task has finished (AppleScript `.scpt`/`.applescript`, shell script, or app).
     @Published public var completionScript: URL?
 
     public var onLog: ((String) -> Void)?
     public var onTaskFinished: ((BatchTask) -> Void)?
 
+    /// A task has run since processing started, so finishing means something was done.
+    private var ranTasks = false
+    private var removeWhenStopped = Set<UUID>()
+
     public init() {}
 
-    public func add(_ spec: JobSpec) {
-        tasks.append(BatchTask(spec: spec))
+    /// With `keepExisting`, the output is renamed rather than replacing a file on disk or another task's output.
+    @discardableResult
+    public func add(_ spec: JobSpec, keepExisting: Bool = false) -> BatchTask {
+        let task = BatchTask(spec: keepExisting ? unique(spec) : spec)
+        tasks.append(task)
         if autoStart { start() } else if isProcessing { pump() }
+        return task
+    }
+
+    private func unique(_ spec: JobSpec, ignoring id: UUID? = nil) -> JobSpec {
+        // Lowercased: Mac volumes normally ignore case in file names.
+        let claimed = Set(tasks.filter { $0.id != id && $0.status != .completed }.flatMap(\.spec.outputFiles).map { $0.path.lowercased() })
+        return spec.renamed { claimed.contains($0.path.lowercased()) || FileManager.default.fileExists(atPath: $0.path) }
     }
 
     public func remove(_ ids: Set<UUID>) {
-        for t in tasks where ids.contains(t.id) && t.status.isRunning { cancel(t) }
+        for t in tasks where ids.contains(t.id) && t.status.isRunning { removeWhenStopped.insert(t.id); cancel(t) }
         tasks.removeAll { ids.contains($0.id) && !$0.status.isRunning }
+    }
+
+    /// Removes completed, stopped and failed tasks; waiting and held ones stay.
+    public func clearFinished() {
+        tasks.removeAll { $0.status == .completed || $0.status == .cancelled || $0.status.isFailure }
     }
 
     public func clear() { remove(Set(tasks.map(\.id))) }
@@ -76,6 +95,7 @@ public final class BatchQueue: ObservableObject {
             if t.status == .waiting { t.status = .held } else if t.status == .held { t.status = .waiting }
         }
         objectWillChange.send()
+        if isProcessing { pump() }
     }
 
     public func repeatTasks(_ ids: Set<UUID>) {
@@ -85,7 +105,9 @@ public final class BatchQueue: ObservableObject {
     }
 
     public func redirect(_ ids: Set<UUID>, to folder: URL) {
-        for t in tasks where ids.contains(t.id) && !t.status.isRunning { t.spec = t.spec.redirected(to: folder) }
+        for t in tasks where ids.contains(t.id) && !t.status.isRunning {
+            t.spec = unique(t.spec.redirected(to: folder), ignoring: t.id)
+        }
         objectWillChange.send()
     }
 
@@ -101,6 +123,13 @@ public final class BatchQueue: ObservableObject {
     public func cancelAll() {
         isProcessing = false
         for t in tasks where t.status.isRunning { cancel(t) }
+    }
+
+    /// Stops running tasks and drops waiting ones, so none of them starts later.
+    public func stopEverything() {
+        for t in tasks where t.status == .waiting { t.status = .cancelled }
+        cancelAll()
+        objectWillChange.send()
     }
 
     public func cancel(_ task: BatchTask) {
@@ -125,20 +154,22 @@ public final class BatchQueue: ObservableObject {
             guard let next else { break }
             run(next)
         }
-        if runningCount == 0 && !tasks.contains(where: { $0.status == .waiting }) {
+        // A task that fails at once finishes inside run(), so a nested call may already have ended the batch.
+        if isProcessing && runningCount == 0 && !tasks.contains(where: { $0.status == .waiting }) {
             isProcessing = false
-            runCompletionScript()
+            if ranTasks { ranTasks = false; runCompletionScript() }
         }
     }
 
     private func run(_ task: BatchTask) {
+        ranTasks = true
         task.status = .running(0)
         task.log = []
         onLog?("Started: \(task.title)")
-        if case .download(let url) = task.spec.kind {
+        if case .download(let url) = task.spec.kind, !PageResolver.isPlaylist(url) {
             let d = Downloader()
             task.downloader = d
-            d.onProgress = { [weak task] p in DispatchQueue.main.async { task?.status = .running(p) } }
+            d.onProgress = { [weak task] p in DispatchQueue.main.async { if task?.status.isRunning == true { task?.status = .running(p) } } }
             Task {
                 do {
                     _ = try await d.download(url, to: task.spec.output)
@@ -190,6 +221,7 @@ public final class BatchQueue: ObservableObject {
         task.downloader = nil
         onLog?("\(status.label): \(task.title)")
         onTaskFinished?(task)
+        if removeWhenStopped.remove(task.id) != nil { tasks.removeAll { $0 === task } }
         objectWillChange.send()
         pump()
     }

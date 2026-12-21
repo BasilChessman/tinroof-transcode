@@ -107,6 +107,10 @@ public final class FFmpegProcess: @unchecked Sendable {
             } catch {
                 return .failed("Could not start ffmpeg: \(error.localizedDescription)")
             }
+            lock.lock()
+            let cancelledWhileStarting = cancelled
+            lock.unlock()
+            if cancelledWhileStarting { p.interrupt() }
             p.waitUntilExit()
             out.fileHandleForReading.readabilityHandler = nil
             err.fileHandleForReading.readabilityHandler = nil

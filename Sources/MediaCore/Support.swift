@@ -107,6 +107,10 @@ public final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked 
 
     public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         do {
+            // An error page ("404 not found") is not the file that was asked for.
+            if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw MediaError.failed("The server answered \(http.statusCode) (\(HTTPURLResponse.localizedString(forStatusCode: http.statusCode))).")
+            }
             if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
             try FileManager.default.moveItem(at: location, to: destination)
             continuation?.resume(returning: destination)
@@ -130,6 +134,9 @@ public enum PageResolver {
         let mediaExtensions: Set<String> = SequenceDetector.videoExtensions.union(SequenceDetector.audioExtensions).union(["m3u8", "mpd"])
         return mediaExtensions.contains(url.pathExtension.lowercased()) || url.scheme == "ftp"
     }
+
+    /// HLS and DASH playlists: text files that list the pieces of a stream, so ffmpeg must fetch them.
+    public static func isPlaylist(_ url: URL) -> Bool { ["m3u8", "mpd"].contains(url.pathExtension.lowercased()) }
 
     /// Returns the direct URL of the best single-file format, or nil if yt-dlp is unavailable or fails.
     public static func resolve(_ page: URL) -> URL? {

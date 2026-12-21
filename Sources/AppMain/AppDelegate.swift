@@ -125,27 +125,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     /// Opens dropped or chosen files. Several MPEG files are joined into one stream; other files open separately.
-    /// Player to close when the next clip opens (Replace in the drop dialog).
-    private weak var replacementTarget: PlayerWindowController?
-
-    /// Opens files in place of an existing player: the new clip takes its window position, and the old one closes.
-    func open(_ urls: [URL], replacing player: PlayerWindowController) {
-        replacementTarget = player
-        open(urls)
-    }
-
-    func open(_ urls: [URL]) {
+    /// With `replacing`, the first clip takes that player's window position and the old player closes.
+    func open(_ urls: [URL], replacing player: PlayerWindowController? = nil) {
         let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         var isDir: ObjCBool = false
         if sorted.count == 1, FileManager.default.fileExists(atPath: sorted[0].path, isDirectory: &isDir), isDir.boolValue {
-            openDVD(at: sorted[0]); return
+            openDVD(at: sorted[0], replacing: player); return
         }
         let mpegExt: Set<String> = ["vob", "ts", "m2t", "mts", "mpg", "mpeg", "m2p", "vro", "mod", "tod", "rec", "vid", "tp", "trp", "dat", "pvr", "vdr", "m2v"]
         if sorted.count > 1 && sorted.allSatisfy({ mpegExt.contains($0.pathExtension.lowercased()) }) {
-            openSource(sorted)
+            openSource(sorted, replacing: player)
             return
         }
-        for url in sorted {
+        for (i, url) in sorted.enumerated() {
+            let old = i == 0 ? player : nil
             let seq = SequenceDetector.sequence(for: url)
             if seq.count > 1 {
                 let a = NSAlert()
@@ -153,26 +146,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 a.informativeText = seq.map(\.lastPathComponent).joined(separator: "\n")
                 a.addButton(withTitle: "Open All Together")
                 a.addButton(withTitle: "Open This File Only")
-                openSource(a.runModal() == .alertFirstButtonReturn ? seq : [url])
+                openSource(a.runModal() == .alertFirstButtonReturn ? seq : [url], replacing: old)
             } else {
-                openSource([url])
+                openSource([url], replacing: old)
             }
         }
     }
 
-    func openSource(_ locations: [URL], companionAudio: URL? = nil) {
+    func openSource(_ locations: [URL], companionAudio: URL? = nil, replacing player: PlayerWindowController? = nil) {
         let companion = companionAudio ?? (locations.count == 1 && locations[0].isFileURL ? SequenceDetector.companionAudio(for: locations[0]) : nil)
         let name = locations.first?.lastPathComponent ?? "stream"
         log("Opening \(name)…")
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [weak player] in
             do {
                 let src = try SourceMedia.open(locations, companionAudio: companion)
-                await MainActor.run {
-                    if self.batchIsOpen && self.addingFilesToBatch { return }
+                await MainActor.run { [weak player] in
                     let doc = PlayerDocument(source: src)
                     let pc = PlayerWindowController(doc: doc)
-                    let replaced = self.replacementTarget?.window
-                    self.replacementTarget = nil
+                    let replaced = player?.window
                     if let old = replaced {
                         // Replace: the new clip takes the old player's place.
                         pc.window?.setFrameTopLeftPoint(NSPoint(x: old.frame.minX, y: old.frame.maxY))
@@ -193,7 +184,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 }
             } catch {
                 await MainActor.run {
-                    self.replacementTarget = nil   // keep the current clip if the new one can't be opened
                     self.log("Cannot open \(name): \(error.localizedDescription)")
                     let a = NSAlert(error: error)
                     a.messageText = "“\(name)” could not be opened."
@@ -212,7 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         openDVD(at: url)
     }
 
-    func openDVD(at url: URL) {
+    func openDVD(at url: URL, replacing player: PlayerWindowController? = nil) {
         let titles = DVDScanner.titles(at: url)
         guard !titles.isEmpty else {
             let a = NSAlert(); a.messageText = "No DVD titles were found in “\(url.lastPathComponent)”."; a.runModal(); return
@@ -225,12 +215,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             for t in titles { popup.addItem(withTitle: t.label) }
             popup.selectItem(at: titles.firstIndex(of: chosen) ?? 0)
             a.accessoryView = popup
-            a.addButton(withTitle: batchIsOpen ? "Add to Batch" : "Open")
+            a.addButton(withTitle: "Open")
             a.addButton(withTitle: "Cancel")
             guard a.runModal() == .alertFirstButtonReturn else { return }
             chosen = titles[popup.indexOfSelectedItem]
         }
-        openSource(chosen.files)
+        openSource(chosen.files, replacing: player)
     }
 
     @objc func openURL(_ sender: Any?) {
@@ -263,7 +253,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     // MARK: Jobs
 
     var batchIsOpen: Bool { panels["batch"]?.window?.isVisible == true }
-    var addingFilesToBatch = false
 
     /// Runs a job now, or adds it to the batch list when the batch window is open.
     func submit(_ spec: JobSpec) {
@@ -293,18 +282,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
-    /// Asks for an output location, then submits the job.
-    func chooseOutputAndSubmit(kind: JobKind, request: RenderRequest, suggestedName: String, ext: String, from window: NSWindow?) {
+    /// The save panel only asks about the name typed in it. Asks before replacing any other existing file.
+    private func confirmReplacing(_ files: [URL]) -> Bool {
+        let existing = files.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty else { return true }
+        let a = NSAlert()
+        a.messageText = existing.count == 1 ? "“\(existing[0].lastPathComponent)” already exists. Replace it?" : "Replace \(existing.count) existing files?"
+        a.informativeText = existing.map(\.path).joined(separator: "\n")
+        a.addButton(withTitle: "Replace")
+        a.addButton(withTitle: "Cancel")
+        return a.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Asks for an output location, then submits the job. Returns whether it was submitted
+    /// (known at once only without `window`, when the panel is modal).
+    @discardableResult
+    func chooseOutputAndSubmit(kind: JobKind, request: RenderRequest, suggestedName: String, ext: String, from window: NSWindow?) -> Bool {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = suggestedName + (ext.isEmpty ? "" : "." + ext)
         if let t = UTType(filenameExtension: ext) { panel.allowedContentTypes = [t] }
         panel.allowsOtherFileTypes = true
         panel.canCreateDirectories = true
-        let handler = { (response: NSApplication.ModalResponse) in
-            guard response == .OK, let url = panel.url else { return }
-            self.submit(JobSpec(kind: kind, request: request, output: url))
+        let finish = { (response: NSApplication.ModalResponse) -> Bool in
+            guard response == .OK, let url = panel.url else { return false }
+            let spec = JobSpec(kind: kind, request: request, output: url)
+            guard self.confirmReplacing(spec.outputFiles.filter { $0.path != url.path }) else { return false }
+            self.submit(spec)
+            return true
         }
-        if let window { panel.beginSheetModal(for: window, completionHandler: handler) } else { handler(panel.runModal()) }
+        guard let window else { return finish(panel.runModal()) }
+        panel.beginSheetModal(for: window) { _ = finish($0) }
+        return false
     }
 
     // MARK: Commands routed through the current player
@@ -337,7 +345,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         panel.beginSheetModal(for: p.window!) { response in
             guard response == .OK, var url = panel.url else { return }
             let format = SaveAsFormat.allCases[popup.indexOfSelectedItem]
-            url = url.deletingPathExtension().appendingPathExtension(format.fileExtension(source: src))
+            // Swap a media extension for the chosen format's; "Part 1.5" is a name, not an extension.
+            let typed = url
+            if SequenceDetector.videoExtensions.union(SequenceDetector.audioExtensions).contains(url.pathExtension.lowercased()) { url = url.deletingPathExtension() }
+            url = url.appendingPathExtension(format.fileExtension(source: src))
+            guard url.path == typed.path || self.confirmReplacing([url]) else { return }
             let req = p.doc.renderRequest(lossless: true, allAudio: true)
             self.submit(JobSpec(kind: .saveAs(format), request: req, output: url))
         }
@@ -353,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if kind != .audio && player.doc.videoStream == nil {
             let a = NSAlert(); a.messageText = "This stream has no video track."; a.runModal(); return nil
         }
-        if kind == .audio && player.doc.audioInfo == nil {
+        if kind == .audio && player.doc.exportAudioInfo == nil {
             let a = NSAlert(); a.messageText = "This stream has no audio track."; a.runModal(); return nil
         }
         let model = ExporterModel(kind: kind, player: player, presets: presets)
@@ -375,7 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc func checkStream(_ sender: Any?) {
         guard let p = currentPlayer else { return }
-        let req = p.doc.renderRequest(lossless: true, allAudio: true)
+        let req = p.doc.renderRequest(lossless: false, allAudio: true)
         log("Checking \(p.doc.title)…")
         immediate.add(JobSpec(kind: .checkStream, request: req, output: URL(fileURLWithPath: "/dev/null")))
         showProgress(nil)

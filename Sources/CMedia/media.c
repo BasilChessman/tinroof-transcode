@@ -269,11 +269,47 @@ void mc_set_audio_mode(MCDecoder *d, MCAudioMode mode) { d->audio_mode = mode; }
 void mc_set_audio_output_rate(MCDecoder *d, int rate) { d->out_rate = rate > 0 ? rate : 48000; }
 void mc_set_decode_enabled(MCDecoder *d, int video, int audio) { d->decode_video = video; d->decode_audio = audio; }
 
-int mc_seek(MCDecoder *d, double seconds) {
-    int64_t ts = (int64_t)((seconds + d->start_time) * AV_TIME_BASE);
+static int seek_to(MCDecoder *d, int64_t ts) {
     int r = avformat_seek_file(d->fmt, -1, INT64_MIN, ts, ts, 0);
     if (r < 0) r = av_seek_frame(d->fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
     if (r < 0) r = av_seek_frame(d->fmt, -1, ts, AVSEEK_FLAG_ANY);
+    return r;
+}
+
+// Whether decoding from here reaches `ts`: the next keyframe of the decoded stream is not after it. Reads packets.
+static int starts_before(MCDecoder *d, int64_t ts) {
+    int idx = d->vctx && d->decode_video ? d->vidx : d->aidx;
+    if (idx < 0) return 1;
+    double tb = av_q2d(d->fmt->streams[idx]->time_base), target = (double)ts / AV_TIME_BASE;
+    int found = 0;
+    while (!found && av_read_frame(d->fmt, d->pkt) >= 0) {
+        if (d->pkt->stream_index == idx && (d->pkt->flags & AV_PKT_FLAG_KEY)) {
+            int64_t t = d->pkt->pts != AV_NOPTS_VALUE ? d->pkt->pts : d->pkt->dts;
+            found = t == AV_NOPTS_VALUE || t * tb <= target + 0.001 ? 1 : -1;
+        }
+        av_packet_unref(d->pkt);
+    }
+    return found == 1;
+}
+
+int mc_seek(MCDecoder *d, double seconds) {
+    int64_t ts = (int64_t)((seconds + d->start_time) * AV_TIME_BASE);
+    av_packet_unref(d->pkt);
+    int r = seek_to(d, ts);
+    // Transport and program streams have no index, and their seek can land after the keyframe that is
+    // needed. Check, and step further back until it is found, or start from the beginning of the file.
+    const char *name = d->fmt->iformat->name;
+    if (r >= 0 && (!strcmp(name, "mpegts") || !strcmp(name, "mpeg"))) {
+        static const double back[] = {0, 0.25, 0.75, 2, 5, 12, 25};
+        int ok = 0;
+        for (int i = 0; i < 7 && !ok; i++) {
+            int64_t from = ts - (int64_t)(back[i] * AV_TIME_BASE);
+            if (i > 0 && seek_to(d, from) < 0) break;
+            if (starts_before(d, ts)) ok = seek_to(d, from) >= 0;   // back to where the check began
+            if (from < (int64_t)(d->start_time * AV_TIME_BASE)) break;
+        }
+        if (!ok) r = av_seek_frame(d->fmt, -1, 0, AVSEEK_FLAG_BYTE);
+    }
     if (d->vctx) avcodec_flush_buffers(d->vctx);
     if (d->actx) avcodec_flush_buffers(d->actx);
     if (d->swr) { free_swr(d); }

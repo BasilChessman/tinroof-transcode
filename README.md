@@ -20,7 +20,7 @@ The release DMG needs nothing else installed. To build TRT yourself from this re
 ```sh
 swift build                       # debug build
 ./scripts/make_test_media.sh      # generates TestMedia/ (MPEG-2/AC3 5.1, H.264 TS, split VOBs)
-swift test                        # 23 tests: model + real ffmpeg conversions for every target and codec
+swift test                        # 47 tests: model, player, and real ffmpeg conversions for every target and codec
 ./scripts/build_app.sh             # build/TinRoof Transcode.app
 ./scripts/make_screenshots.sh       # refresh docs/screenshots and the guide's images after UI changes
 ```

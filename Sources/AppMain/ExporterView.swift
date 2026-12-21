@@ -10,6 +10,8 @@ final class ExporterModel: ObservableObject {
     /// When set, "Make" adds one batch task per source instead of exporting the player's selection.
     var batchSources: [SourceMedia]?
     var batchFolder: URL?
+    /// "Fix timecode breaks" in the Add Files dialog.
+    var batchFixBreaks = false
     var close: (() -> Void)?
 
     @Published var settings: ExportSettings {
@@ -39,9 +41,7 @@ final class ExporterModel: ObservableObject {
         var s = Self.lastSettings[kind] ?? ExportSettings.defaults(for: kind)
         if let v = player?.doc.videoInfo {
             if Self.lastSettings[kind] == nil {
-                s.frameSize = kind == .frame ? nil : CommandBuilder.defaultFrameSize(for: s, source: v)
-                if !v.fieldOrder.isInterlaced { s.interlacedScaling = false }
-                s.dvWidescreen = v.displayAspect > 1.5          // DV: 16:9 for widescreen sources
+                Self.fit(&s, to: v)
             } else if let fs = s.frameSize, !s.broadcastGeometry,
                       (Double(fs.width) >= Double(fs.height)) != (v.displayAspect >= 1) {
                 // Remembered size has the other orientation (e.g. 16:9 settings, 9:16 clip): fit this clip instead.
@@ -56,8 +56,18 @@ final class ExporterModel: ObservableObject {
         reloadPresets()
     }
 
+    /// Settings that follow the clip: frame size, interlaced scaling and DV shape.
+    private static func fit(_ s: inout ExportSettings, to v: StreamInfo) {
+        s.frameSize = s.kind == .frame ? nil : CommandBuilder.defaultFrameSize(for: s, source: v)
+        if !v.fieldOrder.isInterlaced { s.interlacedScaling = false }
+        s.dvWidescreen = v.displayAspect > 1.5          // DV: 16:9 for widescreen sources
+    }
+
+    /// Shapes the settings for the first file of a batch.
+    func fitToSource() { if let v = source { var s = settings; Self.fit(&s, to: v); settings = s } }
+
     var source: StreamInfo? { player?.doc.videoInfo ?? batchSources?.first?.info.videoStreams.first }
-    var audioSource: StreamInfo? { player?.doc.audioInfo ?? batchSources?.first?.info.audioStreams.first }
+    var audioSource: StreamInfo? { player?.doc.exportAudioInfo ?? batchSources?.first?.info.audioStreams.first }
 
     func isAvailable(_ c: VideoCodec) -> Bool { available.contains(c.encoderName) }
 
@@ -93,7 +103,7 @@ final class ExporterModel: ObservableObject {
 
     func resetAll() {
         var s = ExportSettings.defaults(for: kind)
-        if let v = source, kind != .frame { s.frameSize = CommandBuilder.defaultFrameSize(for: s, source: v) }
+        if let v = source { Self.fit(&s, to: v) }
         settings = s
     }
 
@@ -182,7 +192,7 @@ final class ExporterModel: ObservableObject {
 
     /// Renders the current frame through the complete filter chain.
     func makePreview() {
-        guard let p = player, let loc = p.doc.edit.locate(p.doc.position) else { return }
+        guard let p = player, let loc = p.doc.edit.locate(p.currentTime) else { return }
         var req = p.doc.renderRequest(lossless: false, allAudio: false)
         req.segments = [Segment(sourceID: loc.sourceID, start: loc.sourceTime, end: loc.sourceTime + 1)]
         req.sources = Array(p.doc.sources.values)
@@ -232,10 +242,11 @@ final class ExporterModel: ObservableObject {
                 let video = src.info.videoStreams.first?.index
                 let audio = src.info.audioStreams.first.map { [$0.index] } ?? []
                 var req = RenderRequest(sources: [src], segments: [Segment(sourceID: src.id, start: 0, end: src.info.duration)], videoStream: video, audioStreams: audio)
+                req.fixDataBreaks = batchFixBreaks
                 req.applyPreferences()
                 req.watermarkImage = watermark(height: settings.frameSize?.height ?? src.info.videoStreams.first?.height ?? 480)
                 let out = folder.appendingPathComponent(src.baseName).appendingPathExtension(settings.outputExtension)
-                AppDelegate.shared.batch.add(JobSpec(kind: .export(settings), request: req, output: out))
+                AppDelegate.shared.batch.add(JobSpec(kind: .export(settings), request: req, output: out), keepExisting: true)
             }
             BatchAddFlow.rememberExportSettings(settings)
             close?()
@@ -243,16 +254,17 @@ final class ExporterModel: ObservableObject {
         }
         guard let p = player else { return }
         var req = p.doc.renderRequest(lossless: false, allAudio: false)
-        if kind == .frame, let loc = p.doc.edit.locate(p.doc.position) {
+        let position = p.currentTime
+        if kind == .frame, let loc = p.doc.edit.locate(position) {
             req.frameTime = loc.sourceTime
             req.segments = [Segment(sourceID: loc.sourceID, start: loc.sourceTime, end: loc.sourceTime + 1)]
             req.selections[loc.sourceID] = StreamSelection(video: p.doc.streams(for: loc.sourceID).video, audio: [])
         }
         req.watermarkImage = watermark(height: outputHeight())
-        let suffix = kind == .frame ? " " + Timecode.format(p.doc.position).replacingOccurrences(of: ":", with: "-") : ""
-        AppDelegate.shared.chooseOutputAndSubmit(kind: .export(settings), request: req, suggestedName: p.doc.primary.baseName + suffix,
+        let suffix = kind == .frame ? " " + Timecode.format(position).replacingOccurrences(of: ":", with: "-") : ""
+        let submitted = AppDelegate.shared.chooseOutputAndSubmit(kind: .export(settings), request: req, suggestedName: p.doc.primary.baseName + suffix,
                                                  ext: settings.outputExtension, from: nil)
-        if kind != .frame { close?() }
+        if submitted && kind != .frame { close?() }
     }
 }
 

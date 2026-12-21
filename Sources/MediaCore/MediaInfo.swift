@@ -41,6 +41,8 @@ public struct StreamInfo: Codable, Hashable, Sendable, Identifiable {
     public var channels: Int
     public var channelLayout: String
     public var bitRate: Int64
+    /// Seconds; `startTime` is on the file's own clock, like `MediaInfo.startTime`.
+    public var startTime: Double
     public var duration: Double
     public var isAttachedPicture: Bool
 
@@ -66,8 +68,12 @@ public struct StreamInfo: Codable, Hashable, Sendable, Identifiable {
 
     public var isSurroundLayout: Bool { channels > 2 }
     /// ffmpeg pan channel names for the surround pair in this layout.
+    /// ffmpeg's plain "5.1" and "5.0" use the back pair; "5.1(side)", 6.x and 7.x have side channels.
     public var surroundPairNames: (String, String) {
-        channelLayout.contains("side") || channelLayout == "5.1" || channelLayout == "7.1" ? ("SL", "SR") : ("BL", "BR")
+        let l = channelLayout
+        if ["4.0", "4.1", "3.0(back)"].contains(l) { return ("BC", "BC") }
+        if l.contains("side") || ["6.0", "6.1", "7.0", "7.1"].contains(l) { return ("SL", "SR") }
+        return ("BL", "BR")
     }
 }
 
@@ -150,6 +156,7 @@ extension StreamInfo {
         channels = Int(s.channels)
         channelLayout = cString(s.channel_layout)
         bitRate = s.bit_rate
+        startTime = s.start_time
         duration = s.duration
         isAttachedPicture = s.is_attached_pic != 0
     }

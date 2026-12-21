@@ -12,11 +12,14 @@ public struct WatchOutput: Codable, Hashable, Identifiable, Sendable {
         self.kind = kind
     }
 
-    /// False for picture outputs given a file without video.
+    /// False for picture outputs given a file without video, and for sound outputs given a silent one.
     public func accepts(_ source: SourceMedia) -> Bool {
+        if case .export(let s) = kind, s.kind == .audio {
+            return !source.info.audioStreams.isEmpty || source.companionInfo?.audioStreams.isEmpty == false
+        }
         if !source.info.videoStreams.isEmpty { return true }
         switch kind {
-        case .export(let s): return s.kind == .audio
+        case .export: return false
         case .convert(let t): return [.demuxAIFF, .demuxM1A, .demuxAC3, .mp4, .mov, .mkv].contains(t)
         default: return true
         }
@@ -191,26 +194,27 @@ public final class WatchFolderManager: ObservableObject {
         }
         let outputs = folder.outputs.filter { $0.accepts(src) }
         guard !outputs.isEmpty else {
-            log("No output suits \(file.lastPathComponent) (it has no video)")
+            log("No output suits \(file.lastPathComponent) (it has no matching video or audio track)")
             inFlight[file.path] = nil
             fileAway(file, to: folder.failedURL)
             return
         }
         try? FileManager.default.createDirectory(at: folder.outputURL, withIntermediateDirectories: true)
-        var ids = Set<UUID>()
+        var tasks: [BatchTask] = []
         for output in outputs {
             var req = RenderRequest(sources: [src], segments: [Segment(sourceID: src.id, start: 0, end: src.info.duration)],
                                     videoStream: src.info.videoStreams.first?.index,
                                     audioStreams: Self.audioStreams(for: output.kind, src))
             prepare?(&req)
-            let suffix = folder.outputs.count > 1 ? " - \(output.name)" : ""
-            let target = Self.uniqueURL(folder.outputURL.appendingPathComponent(src.baseName + suffix)
-                .appendingPathExtension(output.fileExtension(for: src)))
-            queue.add(JobSpec(kind: output.kind, request: req, output: target))
-            if let task = queue.tasks.last { ids.insert(task.id) }
+            let suffix = folder.outputs.count > 1 ? " - " + output.name.replacingOccurrences(of: "/", with: "-") : ""
+            let target = folder.outputURL.appendingPathComponent(src.baseName + suffix)
+                .appendingPathExtension(output.fileExtension(for: src))
+            tasks.append(queue.add(JobSpec(kind: output.kind, request: req, output: target), keepExisting: true))
         }
-        inFlight[file.path] = InFlight(folder: folder.id, taskIDs: ids, failed: false, probing: false)
-        log("Queued \(file.lastPathComponent): \(folder.outputs.map(\.name).joined(separator: ", "))")
+        inFlight[file.path] = InFlight(folder: folder.id, taskIDs: Set(tasks.map(\.id)), failed: false, probing: false)
+        // With the queue already running, a task can have failed before it was recorded above.
+        for t in tasks { taskFinished(t) }
+        log("Queued \(file.lastPathComponent): \(outputs.map(\.name).joined(separator: ", "))")
         if autoEncode { queue.start() }
     }
 

@@ -24,6 +24,7 @@ public enum Timecode {
     public static func parse(_ text: String) -> Double? {
         let t = text.trimmingCharacters(in: .whitespaces)
         guard !t.isEmpty else { return nil }
+        guard t.allSatisfy({ ("0"..."9").contains($0) || $0 == "." || $0 == ":" }), t.contains(where: { ("0"..."9").contains($0) }) else { return nil }
         if t.contains(":") {
             let parts = t.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
             guard parts.count <= 3 else { return nil }
@@ -35,9 +36,9 @@ public enum Timecode {
             return value
         }
         // Colon-less digit runs are read as HHMMSS from the right, with an optional fraction.
-        let pieces = t.split(separator: ".", maxSplits: 1).map(String.init)
+        let pieces = t.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
         let digits = pieces[0]
-        guard !digits.isEmpty, digits.allSatisfy(\.isNumber) else { return Double(t) }
+        guard !digits.isEmpty else { return Double(t) }
         let fraction = pieces.count > 1 ? (Double("0." + pieces[1]) ?? 0) : 0
         if digits.count <= 2 { return Double(digits)! + fraction }
         let padded = String(repeating: "0", count: max(0, 6 - digits.count)) + digits

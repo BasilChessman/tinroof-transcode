@@ -52,6 +52,8 @@ public enum SaveAsFormat: String, Codable, CaseIterable, Sendable {
     public func fileExtension(source: SourceMedia) -> String {
         switch self {
         case .original:
+            // A demuxed .m2v opened with its audio file needs a container that holds both.
+            if source.companionAudio != nil { return "mpg" }
             let ext = source.locations.first?.pathExtension.lowercased() ?? ""
             return ext.isEmpty ? "mkv" : ext
         case .mov: return "mov"
@@ -142,6 +144,43 @@ public struct JobSpec: Codable, Hashable, Sendable, Identifiable {
     public var title: String {
         let name = request.primary?.displayName ?? output.lastPathComponent
         return "\(kind.title): \(name)"
+    }
+
+    /// Every file the job writes (demuxing can write a video and an audio file).
+    public var outputFiles: [URL] {
+        switch kind {
+        case .checkStream: return []
+        case .convert(let t) where t.isDemux:
+            let base = output.deletingPathExtension()
+            let src = request.primary
+            let index = src.flatMap { request.videoStream(for: $0.id) }
+            let mpeg1 = src?.info.streams.first { $0.index == index }?.codec == "mpeg1video"
+            let video = mpeg1 ? "m1v" : "m2v"
+            let extensions: [String]
+            switch t {
+            case .demuxM2V: extensions = [video]
+            case .demuxM2VAIFF: extensions = [video, "aiff"]
+            case .demuxM2VM1A: extensions = [video, "m1a"]
+            case .demuxM2VAC3: extensions = [video, "ac3"]
+            default: extensions = [t.primaryExtension]
+            }
+            return extensions.map(base.appendingPathExtension)
+        default: return [output]
+        }
+    }
+
+    /// Same job, renamed `name 2`, `name 3`… until none of its files is `taken`.
+    public func renamed(avoiding taken: (URL) -> Bool) -> JobSpec {
+        var copy = self
+        let folder = output.deletingLastPathComponent(), ext = output.pathExtension
+        let base = output.deletingPathExtension().lastPathComponent
+        var n = 2
+        while copy.outputFiles.contains(where: taken) {
+            let url = folder.appendingPathComponent("\(base) \(n)")
+            copy.output = ext.isEmpty ? url : url.appendingPathExtension(ext)
+            n += 1
+        }
+        return copy
     }
 
     /// Same job with outputs moved to `folder` (batch "Redirect").

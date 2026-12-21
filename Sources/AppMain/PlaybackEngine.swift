@@ -62,6 +62,7 @@ final class StreamDecoder {
     func seek(_ t: Double) {
         mc_seek(handle, max(0, t))
         lastPTS = -1
+        lastImage = nil
         atEOF = false
     }
 
@@ -194,16 +195,27 @@ final class PlaybackEngine {
         if dec.lastPTS < 0 || target < dec.lastPTS || target > dec.lastPTS + 3 || dec.atEOF {
             dec.seek(target)
         }
-        var best: CGImage? = dec.lastImage
+        var best: CGImage?
         var guardCount = 0
         while let f = dec.next() {
             guardCount += 1
+            dec.lastImage = nil
             dec.lastPTS = f.pts
             dec.lastDuration = max(0.001, f.duration)
             if f.pts + f.duration * 0.5 > target || guardCount > 2000 {
                 best = StreamDecoder.makeImage(f)
                 dec.lastImage = best
                 break
+            }
+        }
+        if best == nil, dec.lastPTS >= 0 {
+            // Past the last frame (sound often runs a little longer): show that last frame.
+            let last = dec.lastPTS
+            dec.seek(last)
+            while let f = dec.next() {
+                dec.lastPTS = f.pts
+                dec.lastDuration = max(0.001, f.duration)
+                if f.pts >= last - 0.001 { best = StreamDecoder.makeImage(f); dec.lastImage = best; break }
             }
         }
         return best.map { ($0, t) }
@@ -223,8 +235,10 @@ final class PlaybackEngine {
             clock.set(timeline: t, host: startHost, rate: 1)
             if snap.hasAudio {
                 if !engine.isRunning { try? engine.start() }
-                player.play(at: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: startHost)))
-                audioQueue.async { self.audioLoop(from: t, snap, generation: g) }
+                if engine.isRunning {   // false when the Mac has no sound output
+                    player.play(at: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: startHost)))
+                    audioQueue.async { self.audioLoop(from: t, snap, generation: g) }
+                }
             }
             videoQueue.async { self.videoLoop(from: t, snap, generation: g) }
         } else {
@@ -264,6 +278,19 @@ final class PlaybackEngine {
     }
 
     nonisolated private func videoLoop(from start: Double, _ snap: PlaybackSnapshot, generation g: Int) {
+        showFrames(from: start, snap, generation: g)
+        // No more pictures: let the clock (and any sound) run to the end of the window, then stop.
+        let end = snap.edit.window.upperBound
+        while generation.isCurrent(g) && clock.now() < end { Thread.sleep(forTimeInterval: 0.01) }
+        DispatchQueue.main.async {
+            guard self.generation.isCurrent(g) else { return }
+            self.clock.set(timeline: end, host: CACurrentMediaTime(), rate: 0)
+            self.stop()
+        }
+    }
+
+    /// Shows each frame at its time until the video ends or playback stops. Returns at once for audio-only files.
+    nonisolated private func showFrames(from start: Double, _ snap: PlaybackSnapshot, generation g: Int) {
         let edit = snap.edit
         guard var loc = edit.locate(start) else { return }
         let end = edit.window.upperBound
@@ -287,6 +314,7 @@ final class PlaybackEngine {
                 continue
             }
             dec.lastPTS = f.pts
+            dec.lastImage = nil
             dec.lastDuration = max(0.001, f.duration)
             if f.pts + f.duration * 0.5 < target { continue } // pre-roll after keyframe seek
             let tl = segStart + (f.pts - seg.start)
@@ -302,14 +330,6 @@ final class PlaybackEngine {
             }
             guard generation.isCurrent(g) else { return }
             DispatchQueue.main.async { if self.generation.isCurrent(g) { self.onFrame?(image, tl) } }
-        }
-        // Reached the end of the window.
-        let finalTime = min(end, clock.now())
-        DispatchQueue.main.async {
-            guard self.generation.isCurrent(g) else { return }
-            while self.clock.now() < finalTime - 0.05 { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
-            self.clock.set(timeline: finalTime, host: CACurrentMediaTime(), rate: 0)
-            self.stop()
         }
     }
 

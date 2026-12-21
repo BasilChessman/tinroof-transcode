@@ -53,9 +53,18 @@ public struct SourceMedia: Codable, Hashable, Sendable, Identifiable {
     /// Opens and probes `locations` (plus a companion audio file when present).
     public static func open(_ locations: [URL], companionAudio: URL? = nil) throws -> SourceMedia {
         let spec = inputSpec(for: locations)
-        let info = try MediaProbe.probe(spec)
+        var info = try MediaProbe.probe(spec)
+        if info.duration <= 0, locations.allSatisfy(\.isFileURL) { info.duration = measuredDuration(spec, info) }
         let companionInfo = try companionAudio.map { try MediaProbe.probe($0.path) }
         return SourceMedia(locations: locations, companionAudio: companionAudio, info: info, companionInfo: companionInfo)
+    }
+
+    /// Raw elementary streams (.m2v, .m1v) state no duration: count their frames instead.
+    private static func measuredDuration(_ spec: String, _ info: MediaInfo) -> Double {
+        guard let stream = info.videoStreams.first ?? info.audioStreams.first,
+              let idx = try? StreamIndex.build(input: spec, streamIndex: stream.index) else { return 0 }
+        if stream.kind == .video, stream.frameRate > 0 { return max(idx.duration, Double(idx.packets) / stream.frameRate) }
+        return idx.duration
     }
 }
 

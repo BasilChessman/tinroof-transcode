@@ -16,8 +16,12 @@ public enum CommandBuilder {
     static let protocols = "file,concat,subfile,crypto,data,http,https,tcp,tls,ftp,pipe"
 
     public static func plan(for job: JobSpec, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws -> FFmpegPlan {
+        if case .download(let url) = job.kind { return try download(url, output: job.output) }
         let req = job.request
-        guard !req.segments.isEmpty, req.duration > 0 else { throw MediaError.failed("There is nothing to process: the selection is empty.") }
+        guard !req.segments.isEmpty, req.duration > 0 else {
+            throw MediaError.failed("There is nothing to process: the selection is empty. Lossless commands also need a keyframe inside it: select more, turn on Preserve GOPs in Settings, or use an Export command.")
+        }
+        try protectSources(job)
         switch job.kind {
         case .convert(let target):
             return try convert(target, req, output: job.output, tmp: temporaryDirectory)
@@ -31,12 +35,30 @@ public enum CommandBuilder {
             var args = commonPrefix
             let src = req.primary!
             args += ["-fflags", "+genpts", "-i", src.inputSpec]
-            if let v = req.videoStream { args += ["-map", "0:\(v)"] }
-            for a in req.audioStreams { args += ["-map", "0:\(a)"] }
+            if let v = req.videoStream(for: src.id) { args += ["-map", "0:\(v)"] }
+            for a in req.audioStreams(for: src.id) { args += ["-map", "0:\(a)"] }
             args += ["-f", "null", "-"]
             return FFmpegPlan(commands: [args], outputs: [], duration: src.info.duration, temporaryFiles: [])
         case .download:
-            throw MediaError.unsupported("Downloads are handled by the downloader, not ffmpeg.")
+            throw MediaError.unsupported("Downloads are handled above.")
+        }
+    }
+
+    /// Saves an HLS or DASH stream. Other downloads are handled by `Downloader`.
+    static func download(_ url: URL, output: URL) throws -> FFmpegPlan {
+        guard PageResolver.isPlaylist(url) else { throw MediaError.unsupported("Downloads are handled by the downloader, not ffmpeg.") }
+        // The length is unknown, so progress stays at 0 % until the end.
+        return FFmpegPlan(commands: [commonPrefix + ["-i", url.absoluteString, "-c", "copy", output.path]], outputs: [output],
+                          duration: .infinity, temporaryFiles: [])
+    }
+
+    /// Source files are never overwritten. ffmpeg itself notices only when a single input is also the output,
+    /// not with joined files or concat lists.
+    static func protectSources(_ job: JobSpec) throws {
+        func key(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased() }
+        let inputs = Set(job.request.sources.flatMap { $0.locations + [$0.companionAudio].compactMap { $0 } }.filter(\.isFileURL).map(key))
+        if let clash = job.outputFiles.first(where: { inputs.contains(key($0)) }) {
+            throw MediaError.failed("“\(clash.lastPathComponent)” is one of the files being read, so it can't be replaced. Choose another name or folder.")
         }
     }
 
@@ -99,14 +121,26 @@ public enum CommandBuilder {
         return a
     }
 
+    /// Transport and program streams have no index; ffmpeg's fast seek can land past the wanted time.
+    static func hasUnreliableSeek(_ src: SourceMedia) -> Bool { ["mpegts", "mpeg"].contains(src.info.formatName) }
+
+    /// Extra material read before a segment of such a file (more than its usual keyframe distance), trimmed off after decoding.
+    static func leadIn(_ time: Double, _ src: SourceMedia) -> Double { hasUnreliableSeek(src) ? min(12, max(0, time)) : 0 }
+
     static func writeConcatList(_ req: RenderRequest, companion: Bool, tmp: URL) throws -> URL {
         var text = "ffconcat version 1.0\n"
         for s in req.segments {
             guard let src = req.source(s.sourceID) else { continue }
             let spec = companion ? (src.companionAudio?.path ?? src.inputSpec) : src.inputSpec
             text += "file '\(spec.replacingOccurrences(of: "'", with: "'\\''"))'\n"
-            if s.start > 0.0005 { text += "inpoint \(Timecode.ffmpeg(s.start))\n" }
-            if src.info.duration <= 0 || s.end < src.info.duration - 0.0005 { text += "outpoint \(Timecode.ffmpeg(s.end))\n" }
+            // Unlike -ss, these are the file's own timestamps, which rarely start at zero in TS and MPEG files.
+            let origin = companion ? (src.companionInfo ?? src.info).startTime : src.info.startTime
+            func stamp(_ t: Double) -> String { String(format: "%.6f", t + origin) }
+            // A hair early in TS and MPEG files: their seek compares decoding times, and aiming exactly at a
+            // keyframe lands on the next one, losing a whole group of pictures at every cut.
+            let early = hasUnreliableSeek(src) && !companion ? 0.1 : 0
+            if s.start > 0.0005 { text += "inpoint \(stamp(max(0, s.start - early)))\n" }
+            if src.info.duration <= 0 || s.end < src.info.duration - 0.0005 { text += "outpoint \(stamp(s.end))\n" }
         }
         let url = tmp.appendingPathComponent("concat-\(UUID().uuidString).ffconcat")
         try text.write(to: url, atomically: true, encoding: .utf8)
@@ -117,8 +151,8 @@ public enum CommandBuilder {
 
     static func convert(_ target: ConvertTarget, _ req: RenderRequest, output: URL, tmp: URL) throws -> FFmpegPlan {
         let src = req.primary!
-        let video = req.videoStream.flatMap { v in src.info.streams.first { $0.index == v } }
-        let audios = req.audioStreams.compactMap { a in src.info.streams.first { $0.index == a } }
+        let video = req.videoStream(for: src.id).flatMap { v in src.info.streams.first { $0.index == v } }
+        let audios = req.audioStreams(for: src.id).compactMap { a in src.info.streams.first { $0.index == a } }
         let companionAudio = src.companionInfo?.audioStreams.first
         let firstAudio = companionAudio ?? audios.first
 
@@ -204,17 +238,26 @@ public enum CommandBuilder {
         var args = commonPrefix + inputs.args
         let streams = src.info.streams.filter { ($0.kind == .video && !$0.isAttachedPicture) || $0.kind == .audio }
         // Every video track, and the audio tracks that were not deleted.
-        for s in streams where s.kind == .video || req.audioStreams.contains(s.index) {
+        let keptAudio = req.audioStreams(for: src.id)
+        for s in streams where s.kind == .video || keptAudio.contains(s.index) {
             args += ["-map", "0:\(s.index)"]
         }
         if inputs.count > 1 { args += ["-map", "1:a:0"] }
         args += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
         let ext = format.fileExtension(source: src)
         switch ext {
-        case "mp4", "m4v": args += ["-movflags", "+faststart"]
+        case "mp4", "m4v": args += ["-movflags", "+faststart", "-f", "mp4"]
         case "mpg", "mpeg", "vob", "m2p": args += ["-f", "dvd"]
         case "ts", "m2t", "mts", "m2ts", "trp", "tp": args += ["-f", "mpegts"]
-        default: break
+        default:
+            // Camcorder and recorder extensions (.mod, .tod, .rec, .vro…) mean nothing to ffmpeg: go by the content.
+            if format == .original {
+                let f = src.info.formatName
+                if f == "mpegts" { args += ["-f", "mpegts"] }
+                else if f == "mpeg" { args += ["-f", "dvd"] }
+                else if f == "mpegvideo" { args += ["-f", src.info.videoStreams.first?.codec == "mpeg1video" ? "mpeg1video" : "mpeg2video"] }
+                else if f == "avi" { args += ["-f", "avi"] }
+            }
         }
         if ["mp4", "m4v", "mov"].contains(ext), src.info.videoStreams.first?.codec == "hevc" { args += ["-tag:v", "hvc1"] }
         args.append(output.path)
@@ -258,6 +301,36 @@ public enum CommandBuilder {
         }
     }
 
+    /// DV and DVD settings with a frame size and frame rate from the same TV standard.
+    static func broadcastSettings(_ s: ExportSettings, source v: StreamInfo) -> (settings: ExportSettings, pal: Bool) {
+        var out = s
+        guard s.broadcastGeometry else { return (s, isPAL(s, v)) }
+        var pal = isPAL(s, v)
+        if s.frameSize == nil || s.videoCodec == .dv {
+            out.frameSize = defaultFrameSize(for: s, source: v)
+        } else if let size = s.frameSize {
+            let heights = [480: 576, 240: 288]      // NTSC: PAL
+            if s.dvStandard == .automatic, heights.keys.contains(size.height) || heights.values.contains(size.height) {
+                pal = heights.values.contains(size.height)
+            } else if pal, let h = heights[size.height] {
+                out.frameSize = FrameSize(size.width, h)
+            } else if !pal, let h = heights.first(where: { $0.value == size.height })?.key {
+                out.frameSize = FrameSize(size.width, h)
+            }
+        }
+        out.frameRate = pal ? 25 : 30000.0 / 1001.0
+        return (out, pal)
+    }
+
+    /// Frame dimensions must be multiples of this for some encoders.
+    static func sizeMultiple(for codec: VideoCodec) -> Int {
+        switch codec {
+        case .hap, .hapAlpha, .hapQ: return 4
+        case .cineform: return 16
+        default: return 1
+        }
+    }
+
     /// Builds the video filter chain. `sourceLabel` and `outputLabel` are filtergraph pad names.
     /// `outputPixelFormat` overrides the codec's pixel format (still frames are rendered as RGB).
     public static func videoFilterChain(_ s: ExportSettings, source v: StreamInfo, watermarkInput: Int?, sourceLabel: String, outputLabel: String,
@@ -269,7 +342,7 @@ public enum CommandBuilder {
         var interlaced = v.fieldOrder.isInterlaced
         var fieldOrder = v.fieldOrder
 
-        if s.deinterlace && interlaced {
+        if s.deinterlace && (interlaced || v.fieldOrder == .unknown) {
             f.append("bwdif=mode=send_frame:parity=auto:deint=all")
             interlaced = false
         }
@@ -334,9 +407,9 @@ public enum CommandBuilder {
             }
             let x = min(max(0, (padW - tw) / 2 - s.centerX), padW - tw)
             let y = min(max(0, (padH - th) / 2 - s.centerY), padH - th)
-            if padW != tw || padH != th || x != 0 || y != 0 {
+            if padW != tw || padH != th || s.centerX != 0 || s.centerY != 0 {
                 // Re-centre by cropping a larger canvas; pad first so offsets never go out of range.
-                if x != (padW - tw) / 2 || y != (padH - th) / 2 || padW != tw || padH != th {
+                if x != (padW - tw) / 2 || y != (padH - th) / 2 || padW != tw || padH != th || s.centerX != 0 || s.centerY != 0 {
                     let canvasW = padW + 2 * abs(s.centerX), canvasH = padH + 2 * abs(s.centerY)
                     if canvasW != padW || canvasH != padH {
                         f.append("pad=\(canvasW):\(canvasH):\(abs(s.centerX)):\(abs(s.centerY)):black")
@@ -356,6 +429,12 @@ public enum CommandBuilder {
                 outW = tw - c.left - c.right
                 outH = th - c.top - c.bottom
             }
+        }
+        let multiple = s.kind == .frame ? 1 : sizeMultiple(for: s.videoCodec)
+        if outW % multiple != 0 || outH % multiple != 0 {
+            func nearest(_ n: Int) -> Int { max(multiple, (n + multiple / 2) / multiple * multiple) }
+            outW = nearest(outW); outH = nearest(outH)
+            f.append("scale=\(outW):\(outH):flags=\(flags)")
         }
 
         if let rate = s.frameRate, rate > 0 {
@@ -544,8 +623,25 @@ public enum CommandBuilder {
         return f.isEmpty ? [] : ["-af", f.joined(separator: ",")]
     }
 
-    static func audioEncoderArgs(_ s: ExportSettings, container: String) -> [String] {
+    /// The nearest sample rate the encoder accepts (the next one up, or its highest).
+    static func sampleRate(_ rate: Int, for format: AudioFormat) -> Int {
+        let rates: [Int]
+        switch format {
+        case .opus: rates = [48000]
+        case .mp2, .ac3: rates = [32000, 44100, 48000]
+        case .aac, .mp3: rates = [22050, 32000, 44100, 48000]
+        default: return rate
+        }
+        return rates.first { $0 >= rate } ?? rates.last!
+    }
+
+    static func audioEncoderArgs(_ settings: ExportSettings, container: String, sourceChannels: Int) -> [String] {
         var a: [String] = []
+        var s = settings
+        let channels = s.audioChannels > 0 ? s.audioChannels : max(1, sourceChannels)
+        if s.audioFormat == .mp2 { s.audioBitrateKbps = min(384, s.audioBitrateKbps) }
+        if s.audioFormat == .opus { s.audioBitrateKbps = min(256 * channels, s.audioBitrateKbps) }
+        if s.audioSampleRate > 0 { s.audioSampleRate = sampleRate(s.audioSampleRate, for: s.audioFormat) }
         switch s.audioFormat {
         case .passThrough: return ["-c:a", "copy"]
         case .none: return ["-an"]
@@ -571,10 +667,13 @@ public enum CommandBuilder {
 
     static func export(_ s: ExportSettings, _ req: RenderRequest, output: URL, tmp: URL) throws -> FFmpegPlan {
         let src = req.primary!
-        let videoInfo = req.videoStream.flatMap { v in src.info.streams.first { $0.index == v } }
-        let audioIndex = req.audioStreams.first
-        let usesCompanion = src.companionAudio != nil
-        let audioInfo = usesCompanion ? src.companionInfo?.audioStreams.first : audioIndex.flatMap { a in src.info.streams.first { $0.index == a } }
+        let videoInfo = req.videoStream(for: src.id).flatMap { v in src.info.streams.first { $0.index == v } }
+        // Sound follows the first clip that has any, so a silent opening clip doesn't mute the rest.
+        let audioInfo = req.segments.lazy.compactMap { seg -> StreamInfo? in
+            guard let clip = req.source(seg.sourceID) else { return nil }
+            if clip.companionAudio != nil { return clip.companionInfo?.audioStreams.first }
+            return req.audioStreams(for: clip.id).first.flatMap { a in clip.info.streams.first { $0.index == a && $0.kind == .audio } }
+        }.first
         let wantsVideo = s.kind != .audio
         if wantsVideo && videoInfo == nil { throw MediaError.unsupported("The stream has no video track to export.") }
         let wantsAudio = audioInfo != nil && s.audioFormat != .none
@@ -587,34 +686,47 @@ public enum CommandBuilder {
         // Clips in different formats (appended files) are normalised to the first clip before joining.
         let mixed = Set(req.segments.map(\.sourceID)).count > 1
         var preGraph: [String] = []
+        // Copied audio can't pass through a filter, so a single segment is then trimmed on output instead.
+        let trimOnOutput = req.segments.count == 1 && wantsAudio && s.audioFormat == .passThrough
+        var outputTrim: [String] = []
         let layout = (audioInfo?.channelLayout.isEmpty == false ? audioInfo!.channelLayout : "stereo")
         for (si, seg) in req.segments.enumerated() {
             guard let ss = req.source(seg.sourceID) else { continue }
-            inputArgs += inputFlags(req) + (wantsVideo ? hardwareDecodeFlags(req, ss, for: s) : []) + trimArgs(seg, duration: ss.info.duration) + ["-i", ss.inputSpec]
+            let lead = leadIn(seg.start, ss)
+            let read = Segment(sourceID: seg.sourceID, start: seg.start - lead, end: seg.end)
+            inputArgs += inputFlags(req) + (wantsVideo ? hardwareDecodeFlags(req, ss, for: s) : []) + trimArgs(read, duration: ss.info.duration) + ["-i", ss.inputSpec]
             let main = inputIndex
+            if lead > 0 && trimOnOutput { outputTrim = ["-ss", Timecode.ffmpeg(lead), "-t", Timecode.ffmpeg(seg.duration)] }
+            /// Drops the lead-in from an input pad, returning the pad to use from here on.
+            func trimmed(_ pad: String, audio: Bool) -> String {
+                guard lead > 0, !trimOnOutput else { return pad }
+                let a = audio ? "a" : "", name = "\(audio ? "ta" : "tv")\(si)"
+                preGraph.append("[\(pad)]\(a)trim=start=\(Timecode.ffmpeg(lead)):duration=\(Timecode.ffmpeg(seg.duration)),\(a)setpts=PTS-\(Timecode.ffmpeg(lead))/TB[\(name)]")
+                return name
+            }
             inputIndex += 1
             if wantsVideo {
-                let v = req.videoStream(for: seg.sourceID) ?? ss.info.videoStreams.first?.index ?? 0
+                let v = trimmed("\(main):\(req.videoStream(for: seg.sourceID) ?? ss.info.videoStreams.first?.index ?? 0)", audio: false)
                 if mixed, let ref = videoInfo {
                     let w = ref.width, h = ref.height
                     let fps = ref.frameRate > 0 ? String(format: "%.5f", ref.frameRate) : ""
-                    preGraph.append("[\(main):\(v)]scale=\(w):\(h):force_original_aspect_ratio=decrease,pad=\(w):\(h):(ow-iw)/2:(oh-ih)/2:black,"
+                    preGraph.append("[\(v)]scale=\(w):\(h):force_original_aspect_ratio=decrease,pad=\(w):\(h):(ow-iw)/2:(oh-ih)/2:black,"
                         + String(format: "setsar=%.6f", ref.sampleAspect) + (fps.isEmpty ? "" : ",fps=\(fps)") + ",format=yuv420p[nv\(si)]")
                     videoPads.append("nv\(si)")
                 } else {
-                    videoPads.append("\(main):\(v)")
+                    videoPads.append(v)
                 }
             }
             if wantsAudio {
                 var pad: String?
                 if let companion = ss.companionAudio {
-                    inputArgs += trimArgs(seg, duration: ss.info.duration) + ["-i", companion.path]
+                    inputArgs += trimArgs(read, duration: ss.info.duration) + ["-i", companion.path]
                     pad = "\(inputIndex):a:0"
                     inputIndex += 1
-                } else if let a = req.audioStreams(for: seg.sourceID).first ?? (seg.sourceID == src.id ? audioIndex : nil) {
+                } else if let a = req.audioStreams(for: seg.sourceID).first {
                     pad = "\(main):\(a)"
                 }
-                if let pad {
+                if let pad = pad.map({ trimmed($0, audio: true) }) {
                     if mixed {
                         preGraph.append("[\(pad)]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=\(layout)[na\(si)]")
                         audioPads.append("na\(si)")
@@ -653,11 +765,9 @@ public enum CommandBuilder {
         var geometry = Geometry(width: 0, height: 0, sampleAspect: 1, interlaced: false)
         var pal = true
         if wantsVideo, let v = videoInfo, let label = vLabel {
-            var settings = s
-            if s.broadcastGeometry && (settings.frameSize == nil || s.videoCodec == .dv) { settings.frameSize = defaultFrameSize(for: s, source: v) }
-            pal = isPAL(settings, v)
-            if s.broadcastGeometry { settings.frameRate = pal ? 25 : 30000.0 / 1001.0 }
-            let chain = videoFilterChain(settings, source: v, watermarkInput: watermarkInput, sourceLabel: label, outputLabel: "vout")
+            let broadcast = broadcastSettings(s, source: v)
+            pal = broadcast.pal
+            let chain = videoFilterChain(broadcast.settings, source: v, watermarkInput: watermarkInput, sourceLabel: label, outputLabel: "vout")
             graph.append(chain.graph)
             geometry = chain.geometry
         }
@@ -680,7 +790,7 @@ public enum CommandBuilder {
 
         var outArgs: [String] = []
         if wantsVideo { outArgs += ["-map", "[vout]"] }
-        outArgs += audioFilter
+        outArgs += audioFilter + outputTrim
         let container: String
         switch s.kind {
         case .quickTime: container = "mov"
@@ -708,7 +818,7 @@ public enum CommandBuilder {
             var a = s
             if s.kind == .dv { a.audioFormat = .pcm; a.audioSampleRate = 48000; a.audioChannels = 2 }
             if s.audioFormat == .passThrough && n > 1 { a.audioFormat = .pcm }
-            audioArgs = audioEncoderArgs(a, container: container)
+            audioArgs = audioEncoderArgs(a, container: container, sourceChannels: audioInfo?.channels ?? 2)
         } else if wantsVideo {
             audioArgs = ["-an"]
         }
@@ -729,7 +839,7 @@ public enum CommandBuilder {
         if wantsVideo && s.multiPass && s.videoCodec.supportsMultiPass {
             let first = commonPrefix + inputArgs + filterArgs + ["-map", "[vout]"]
                 + videoEncoderArgs(s, geometry: geometry, pass: 1, passLog: passLog, pal: pal)
-                + (audioFilter.isEmpty ? ["-an"] : audioFilter + ["-c:a", "pcm_s16le"]) + ["-f", "null", "-"]
+                + (audioFilter.isEmpty ? ["-an"] : audioFilter + ["-c:a", "pcm_s16le"]) + outputTrim + ["-f", "null", "-"]
             let second = commonPrefix + inputArgs + filterArgs + outArgs
                 + videoEncoderArgs(s, geometry: geometry, pass: 2, passLog: passLog, pal: pal) + audioArgs + tail
             commands = [first, second]
@@ -755,18 +865,25 @@ public enum CommandBuilder {
         // Keep the requested time inside the video (audio may run longer than the picture).
         var t = req.frameTime ?? req.segments.first?.start ?? 0
         let frame = info.frameRate > 0 ? 1 / info.frameRate : 0.04
-        let videoEnd = [src.info.duration, info.duration].filter { $0 > 0 }.min() ?? 0
-        if videoEnd > 0 { t = min(t, max(0, videoEnd - 3 * frame)) }
-        t = max(0, t)
-        // Two-stage seek: a fast seek to 2 s before the frame, then decode forward to it. A single
+        // The video track may start a little after the file does.
+        let trackEnd = info.duration > 0 ? max(0, info.startTime - src.info.startTime) + info.duration : 0
+        let videoEnd = [src.info.duration, trackEnd].filter { $0 > 0 }.min() ?? 0
+        if videoEnd > 0 { t = min(t, videoEnd - frame) }
+        // Half a frame early: a time inside a frame, or a hair past its start, still picks the frame the player shows.
+        t = max(0, t - frame / 2)
+        // Two-stage seek: a fast seek to well before the frame, then decode forward to it. A single
         // fast seek straight to the frame can find nothing near the end of some streams.
-        let pre = max(0, t - 2)
+        let pre = max(0, t - max(2, leadIn(t, src)))
         var args = commonPrefix + ["-ss", Timecode.ffmpeg(pre), "-i", src.inputSpec]
         var wmIndex: Int?
         if let wm = req.watermarkImage { args += ["-i", wm.path]; wmIndex = 1 }
-        let chain = videoFilterChain(s, source: info, watermarkInput: wmIndex, sourceLabel: "0:\(v)", outputLabel: "vout", outputPixelFormat: "rgb24")
+        var settings = s
+        settings.frameSize = broadcastSettings(s, source: info).settings.frameSize
+        let chain = videoFilterChain(settings, source: info, watermarkInput: wmIndex, sourceLabel: "0:\(v)", outputLabel: "still", outputPixelFormat: "rgb24")
+        // Repeating the last frame past the end covers streams that end sooner than their stated length.
+        let graph = chain.graph + ";[still]tpad=stop_mode=clone:stop_duration=3[vout]"
         // The second -ss is an output option (after -map): placed before a later -i it would seek that input instead.
-        args += ["-filter_complex", chain.graph, "-map", "[vout]", "-ss", Timecode.ffmpeg(t - pre), "-frames:v", "1", "-update", "1"]
+        args += ["-filter_complex", graph, "-map", "[vout]", "-ss", Timecode.ffmpeg(t - pre), "-frames:v", "1", "-update", "1"]
         switch s.frameFormat {
         case .jpeg: args += ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj444p"]
         case .png: args += ["-c:v", "png"]
